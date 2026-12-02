@@ -2512,14 +2512,41 @@ function normalizeUsableLocalKeys(keys) {
   return out;
 }
 
+// HEMAT CPU (2 Des 2026): beranda & /api/products menghitung stok tiap produk x tiap opsi durasi, dan dulu setiap
+// hitungan memproses ULANG semua key (trim + regex + parse durasi) -> ±50% Active CPU Vercel. Sekarang hasil
+// pemindaian key dicache per array `keys` (WeakMap, ikut terbuang bersama array-nya) dan hanya dihitung ulang
+// kalau isi array berubah (tanda tangan: panjang + beberapa elemen). Hanya dipakai untuk TAMPILAN stok; pengambilan
+// key saat pembelian tetap membaca data segar (consumeLocalProductKey).
+const _keyStatsCache = new WeakMap();
+function _keysSig(keys) {
+  const n = keys.length;
+  return n + '|' + (n ? keys[0] : '') + '|' + (n ? keys[n - 1] : '') + '|' + (n > 2 ? keys[n >> 1] : '') + '|' + (n > 8 ? keys[n >> 2] + '|' + keys[(n * 3) >> 2] : '');
+}
+function _keyStats(keys) {
+  if (!Array.isArray(keys)) return { usable: 0, generic: 0, byDur: new Map() };
+  const sig = _keysSig(keys);
+  const hit = _keyStatsCache.get(keys);
+  if (hit && hit.sig === sig) return hit.stats;
+  const stats = { usable: 0, generic: 0, byDur: new Map() };
+  for (const k of normalizeUsableLocalKeys(keys)) {
+    stats.usable++;
+    if (!k.includes('=')) { stats.generic++; continue; }
+    const p = parseKeyDuration(k);
+    if (p.value === null) continue;
+    const id = p.value + '|' + p.unit;
+    stats.byDur.set(id, (stats.byDur.get(id) || 0) + 1);
+  }
+  _keyStatsCache.set(keys, { sig, stats });
+  return stats;
+}
 function countLocalDurationStock(keys, days, unit) {
-  return normalizeUsableLocalKeys(keys).filter(k => keyMatchesDuration(k, days, unit)).length;
+  return _keyStats(keys).byDur.get(Number(days) + '|' + (unit || 'd')) || 0;
 }
 
 function getLocalOptionStock(product, opt) {
   const keys = Array.isArray(product?.keys) ? product.keys : [];
   if (Number(opt?.days) > 0) return countLocalDurationStock(keys, Number(opt.days), opt.unit === 'h' ? 'h' : 'd');
-  return normalizeUsableLocalKeys(keys).filter(isGenericKey).length;
+  return _keyStats(keys).generic;
 }
 
 // Provider tambahan tidak punya API cek stok, jadi bila durasi sudah dipetakan,
@@ -2634,8 +2661,8 @@ function buildProductStockSummary(rawProduct, settings, snapshot = null) {
     stockByOption,
     stockCount: Math.max(0, Number(stockCount) || 0),
     providerStockUnknown: stockByOption.some(x => x.providerBacked && !x.providerKnown),
-    usableLocalKeyCount: countUsableLocalKeys(product.keys).length,
-    genericLocalKeyCount: countUsableLocalKeys(product.keys).filter(isGenericKey).length
+    usableLocalKeyCount: _keyStats(product.keys).usable,
+    genericLocalKeyCount: _keyStats(product.keys).generic
   };
 }
 
